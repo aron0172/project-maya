@@ -295,7 +295,9 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
 #else
     const bool   use_s64 = false;
     const bool   use_s16 = scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu);
-    const size_t lds_mat = q4k_gdn_wy_mat_tc_lds();
+    const size_t lds_mat =
+        use_pair2 ? (q4k_gdn_wy_mat_tc_persist_off + (2u * (size_t) q4g_gdn_c + (size_t) q4g_gdn_c * (q4g_gdn_c + 1u)) * sizeof(float) + 256u)
+                  : q4k_gdn_wy_mat_tc_lds();
     const size_t lds_s16 = q4k_gdn_wy_state_tc_lds<16>();
     const size_t lds_s32 = q4k_gdn_wy_state_tc_lds<32>();
     const size_t lds_s64 = 0u;

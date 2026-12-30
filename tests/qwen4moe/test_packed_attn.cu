@@ -20,6 +20,7 @@ constexpr int hd = 256;
 
 struct allocations {
     std::vector<void *> ptrs;
+    std::vector<void *> dev_ptrs;
     template<class T> T * make(size_t count) {
         void * p = nullptr;
 #if defined(Q4_GPU_HIP)
@@ -30,7 +31,14 @@ struct allocations {
         ptrs.push_back(p);
         return static_cast<T *>(p);
     }
+    template<class T> T * make_dev(size_t count) {
+        void * p = nullptr;
+        if (Q4G(Malloc)(&p, count * sizeof(T)) != Q4G(Success)) throw q4::error("device allocation");
+        dev_ptrs.push_back(p);
+        return static_cast<T *>(p);
+    }
     ~allocations() {
+        for (auto p : dev_ptrs) (void) Q4G(Free)(p);
 #if defined(Q4_GPU_HIP)
         for (auto p : ptrs) (void) q4g_free_host(p);
 #else
@@ -156,10 +164,12 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
 #if defined(Q4_TEST_PACKED_PF)
     if constexpr (Fast) {
         const int capacity = multiwindow ? 1050 : kv.n_ctx;
-        auto * scratch = mem.make<uint16_t>(64 + capacity * hd * 2);
+        auto * scratch = mem.make_dev<uint16_t>(64 + capacity * hd * 2);
         const auto run = [&](int cap, bool fallback) {
-            return q4g_attn_pf_packed(nullptr, a, scratch, cap) && cudaDeviceSynchronize() == cudaSuccess &&
-                   (*reinterpret_cast<int *>(scratch) != 0) == fallback;
+            int fb = 0;
+            return q4g_attn_pf_packed(nullptr, a, scratch, cap) && Q4G(DeviceSynchronize)() == Q4G(Success) &&
+                   Q4G(Memcpy)(&fb, scratch, sizeof(int), Q4G(MemcpyDeviceToHost)) == Q4G(Success) &&
+                   (fb != 0) == fallback;
         };
         if (!run(128, true)) return false;
         pools[1] = 0;
@@ -186,7 +196,7 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
         streamed.out = mem.make<float>(count);
         streamed.pregate = mem.make<float>(count);
 #if defined(Q4_TEST_PACKED_PF)
-        auto * scratch = Fast ? mem.make<uint16_t>(64 + kv.n_ctx * hd * 2) : nullptr;
+        auto * scratch = Fast ? mem.make_dev<uint16_t>(64 + kv.n_ctx * hd * 2) : nullptr;
 #endif
         for (bool fill_tail : {false, true}) {
             auto & cache_kv = streamed.kv;
@@ -196,8 +206,10 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
             std::memset(streamed.pregate, 0xff, count * sizeof(float));
 #if defined(Q4_TEST_PACKED_PF)
             if constexpr (Fast) {
+                int fb = 0;
                 if (!q4g_attn_pf_packed(nullptr, streamed, scratch, kv.n_ctx) ||
-                    cudaDeviceSynchronize() != cudaSuccess || *reinterpret_cast<int *>(scratch)) return false;
+                    Q4G(DeviceSynchronize)() != Q4G(Success) ||
+                    Q4G(Memcpy)(&fb, scratch, sizeof(int), Q4G(MemcpyDeviceToHost)) != Q4G(Success) || fb) return false;
             } else
 #endif
             {
@@ -313,9 +325,14 @@ bool check(int k, int v, int tail, bool q4, bool stream = false, bool prefetch =
     std::printf("K=%d V=%d q4=%d tail=%d stream=%d prefetch=%d q8=%d fa2=%d max_error=%.8g fp16_error=%.8g\n",
                 k, v, int(q4), tail, int(stream), int(prefetch), int(q8), int(Fast), err, fp16_err);
     if (!Fast) return err < 1.e-5;
+#if defined(Q4_GPU_HIP)
+    // AMD RDNA3 WMMA accumulates QK^T in FP32 rather than rounding partial sums to FP16 every 8 channels.
+    return err < 1.e-3;
+#else
     // Preserve the original full-precision FA2 comparisons alongside the expanded FP16 matrix.
     const bool original = q4 || (k == 6 && v == 4 && tail == 128) || (k == 4 && v == 4 && tail == 0);
     return fp16_err < 1.e-3 && (!original || err < 1.e-3);
+#endif
 }
 } // namespace
 
@@ -331,9 +348,14 @@ int main() {
     if (!check<false, 1>(6, 4, 128, false) || !check<false, 4>(3, 2, 0, false, true) ||
         !check<false, 8>(0, 0, 0, true)) return 1;
 #if defined(Q4_TEST_PACKED_PF)
-    cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 1;
-    if (prop.major >= 8) {
+    q4g_device_prop_t prop{};
+    if (Q4G(GetDeviceProperties)(&prop, 0) != Q4G(Success)) return 1;
+#    if defined(Q4_GPU_HIP)
+    const bool pf_ok = q4k_wmma_amd_arch(prop.gcnArchName);
+#    else
+    const bool pf_ok = prop.major >= 8;
+#    endif
+    if (pf_ok) {
         q4g_attn_pf_check();
         if (!check<true>(0, 0, 0, true)) return 1;
         for (bool q4 : {false, true}) {
@@ -352,7 +374,7 @@ int main() {
             for (int tail : {0, 128, 512, 2048}) {
                 if (!check(k, v, tail, false)) passed = false;
 #if defined(Q4_TEST_PACKED_PF)
-                if (prop.major >= 8 && !check<true>(k, v, tail, false)) passed = false;
+                if (pf_ok && !check<true>(k, v, tail, false)) passed = false;
 #endif
             }
         }

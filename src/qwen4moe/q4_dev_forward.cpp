@@ -36,16 +36,31 @@ namespace {
 
 using q4::error;
 
-// the scratch buffers, in q4_fwd::buf order
+// logical scratch buffers (B_*) and physical allocations in q4_fwd::buf (P_*).
+// Disjoint sub-block arenas (Attention/QSA, GDN, MoE, PLE) share P_WORK.
 enum : int {
     B_RES, B_CUR, B_BLK, B_INJ, B_XN, B_LO, B_GATE,                            // trunk, HC
     B_QF, B_Q, B_K, B_V, B_ATT, B_KRAW, B_QI, B_SCORE, B_PART,                  // attention, QSA (B_GATE: the gate)
     B_QKVZ, B_BA, B_X, B_BETA, B_G, B_O, B_Y,                                   // GDN
-    B_RL, B_XS, B_GU, B_ACT, B_DOWN, B_SHGU, B_SHACT, B_SH, B_SG,               // MoE (B_XS, B_GU unused)
-    B_PKEY, B_PVAL, B_PKEYN, B_PQ, B_PGATE, B_PGATED, B_PNORM,                  // PLE
+    B_RL, B_XS, B_GU, B_ACT, B_DOWN, B_SHGU, B_SHACT, B_SH, B_SG,               // MoE (B_XS, B_ACT alias B_GU)
+    B_PKEY, B_PVAL, B_PKEYN, B_PQ, B_PGATE, B_PGATED, B_PNORM,                  // PLE (B_PGATED aliases B_PKEY)
     B_HIN, B_CAT, B_HD,                                                         // MTP: h rows, [e; h], draft h
     B_N
 };
+
+enum : int {
+    P_RES, P_CUR, P_BLK, P_INJ, P_XN, P_LO, P_SG,
+    P_WORK,
+    P_HIN, P_CAT, P_HD,
+    P_N
+};
+
+struct work_layout {
+    int64_t off[B_N];
+    int64_t total;
+};
+
+int64_t align_f32(int64_t n) { return (n + 63) & ~63LL; }
 
 uint32_t kpool_pad(uint32_t n_pool) {  // the reference's padded pool count (llama.cpp's one-sequence layout)
     const uint32_t p = ((n_pool + 1 + 63) / 64) * 64;
@@ -93,14 +108,87 @@ dims dims_of(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
     return d;
 }
 
+work_layout work_layout_of(const dims & d, int64_t T, int32_t attn_slots, bool with_ple) {
+    work_layout wl{};
+    const int64_t S     = T * std::max<int64_t>(d.k0, 1);
+    const int64_t Ta    = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
+    const int64_t slots = std::max<int64_t>(q4a_attn_slots, attn_slots);
+    auto          pack  = [&](int64_t & cur, int idx, int64_t cnt) {
+        wl.off[idx] = cur;
+        cur += align_f32(std::max<int64_t>(cnt, 1));
+    };
+
+    // Attention / QSA arena
+    int64_t a = 0;
+    pack(a, B_QF, T * 2 * d.nq_max);
+    pack(a, B_Q, T * d.nq_max);
+    pack(a, B_K, T * d.nkv_max);
+    pack(a, B_V, T * d.nkv_max);
+    pack(a, B_ATT, T * d.nq_max);
+    pack(a, B_KRAW, T * d.idim);
+    pack(a, B_QI, T * d.ih * d.idim);
+    pack(a, B_GATE, T * d.nq_max);
+    pack(a, B_SCORE, Ta * d.npad);
+    pack(a, B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
+
+    // GDN arena
+    int64_t g = 0;
+    pack(g, B_QKVZ, T * (d.cd + d.vd));
+    pack(g, B_BA, T * 2 * d.Hv);
+    pack(g, B_X, T * d.cd);
+    pack(g, B_BETA, T * d.Hv);
+    pack(g, B_G, T * d.Hv);
+    pack(g, B_O, T * d.vd);
+    pack(g, B_Y, T * d.vd);
+
+    // MoE arena (B_ACT and B_GU are mutually exclusive: canonical per-slot vs batched/fast gate|up)
+    int64_t m = 0;
+    pack(m, B_RL, T * d.ne);
+    pack(m, B_GU, S * 2 * d.nff_max);
+    wl.off[B_ACT] = wl.off[B_GU];
+    wl.off[B_XS]  = wl.off[B_GU];
+    pack(m, B_DOWN, S * d.E);
+    pack(m, B_SHGU, T * 2 * d.nsh);
+    pack(m, B_SHACT, T * d.nsh);
+    pack(m, B_SH, T * d.E);
+
+    // PLE arena (B_PKEY is dead after norm -> B_PKEYN, so B_PGATED aliases B_PKEY; p.conv aliases B_PKEYN)
+    int64_t p = 0;
+    pack(p, B_PKEY, T * d.D);
+    wl.off[B_PGATED] = wl.off[B_PKEY];
+    pack(p, B_PVAL, T * d.E);
+    pack(p, B_PKEYN, T * d.D);
+    pack(p, B_PQ, T * d.D);
+    pack(p, B_PGATE, T * d.hc);
+    pack(p, B_PNORM, T * d.D);
+
+    wl.total = std::max(std::max(a, g), std::max(m, with_ple ? p : int64_t(1)));
+    return wl;
+}
+
 struct runner {
     q4_fwd &            f;
     const q4_step &     st;
     const q4::hparams & hp;
     dims                d;
     int64_t             T;
+    work_layout         wl;
 
-    float * B(int i) const { return f.buf[(size_t) i]; }
+    float * B(int i) const {
+        switch (i) {
+            case B_RES: return f.buf[(size_t) P_RES];
+            case B_CUR: return f.buf[(size_t) P_CUR];
+            case B_BLK: return f.buf[(size_t) P_BLK];
+            case B_INJ: return f.buf[(size_t) P_INJ];
+            case B_XN:  return f.buf[(size_t) P_XN];
+            case B_LO:  return f.buf[(size_t) P_LO];
+            case B_SG:  return f.buf[(size_t) P_SG];
+            case B_HIN: return f.buf[(size_t) P_HIN];
+            case B_CAT: return f.buf[(size_t) P_CAT];
+            case B_HD:  return f.buf[(size_t) P_HD];
+            default:    return f.buf[(size_t) P_WORK] + wl.off[i];
+        }
+    }
 
     // ---- the refusal direction (q4_fwd::ablate) and the fitting read-out (q4_ablate_capture.h)
     bool               capturing = false;  // this ablating step reads the plain model out (MAYA_ABLATE_CAPTURE)
@@ -398,7 +486,9 @@ struct runner {
                q4fast_hc);
             did_inj = true;
         } else if (f.kernels2 && f.fast != 0 && inj.data != nullptr && inject != nullptr &&
-                   down.type == inj.type && (down.type == q4::T_BF16 || down.type == q4::T_I8G128)) {
+                   down.type == inj.type &&
+                   (down.type == q4::T_BF16 || down.type == q4::T_I8G128 || down.type == q4::T_Q8_0 ||
+                    down.type == q4::T_Q4_K || down.type == q4::T_Q5_K || down.type == q4::T_Q6_K)) {
             q4a_mm di2[2] = {mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo), mka(inj, B(B_XN), d.D, Tn, inject, d.hc)};
             di2[0].epi    = q4_epi_scale_silu_lo;
             di2[0].alpha  = inv_hc;
@@ -482,7 +572,7 @@ struct runner {
         p.gate       = B(B_PGATE);
         p.gated      = B(B_PGATED);
         p.normalized = B(B_PNORM);
-        p.conv       = B(B_PKEY);  // (the key rows are done once keyn is made)
+        p.conv       = B(B_PKEYN);  // (keyn is done once ple_gate finishes; B_PGATED aliases B_PKEY)
         p.res        = B(B_RES);
         p.n_embd     = (int32_t) d.E;
         p.hc         = (int32_t) d.hc;
@@ -1928,63 +2018,32 @@ bool q4_dev_forward_tables_batched(const q4::model & m) {
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
                                           bool with_ple, int32_t attn_slots) {
-    const dims    d = dims_of(m, T_cap, n_ctx);
-    const int64_t T = T_cap, S = T * std::max<int64_t>(d.k0, 1);
-    std::vector<uint64_t> n((size_t) B_N, 1);
+    const dims        d   = dims_of(m, T_cap, n_ctx);
+    const int64_t     T   = T_cap;
+    const bool        ple = with_ple && m.hp().has_ple();
+    const work_layout wl  = work_layout_of(d, T, attn_slots, ple);
+    std::vector<uint64_t> n((size_t) P_N, 1);
     auto set = [&](int i, int64_t v) { n[(size_t) i] = (uint64_t) std::max<int64_t>(v, 1); };
-    set(B_RES, T * d.D);
-    set(B_CUR, T * d.E);
-    set(B_BLK, T * d.E);
-    set(B_INJ, T * d.hc);
-    set(B_XN, T * d.D);
-    set(B_LO, T * std::max<int64_t>(d.lo_max, 64));
-    set(B_QF, T * 2 * d.nq_max);
-    set(B_Q, T * d.nq_max);
-    set(B_K, T * d.nkv_max);
-    set(B_V, T * d.nkv_max);
-    set(B_ATT, T * d.nq_max);
-    set(B_KRAW, T * d.idim);
-    set(B_QI, T * d.ih * d.idim);
-    set(B_GATE, T * d.nq_max);
-    const int64_t Ta    = std::min<int64_t>(T, q4a_attn_ta);  // the attention's sub-batch
-    const int64_t slots = std::max<int64_t>(q4a_attn_slots, attn_slots);
-    set(B_SCORE, Ta * d.npad);
-    set(B_PART, Ta * (d.nq_max / std::max<int64_t>(d.hd, 1)) * slots * (d.hd + 2));
-    set(B_QKVZ, T * (d.cd + d.vd));
-    set(B_BA, T * 2 * d.Hv);
-    set(B_X, T * d.cd);
-    set(B_BETA, T * d.Hv);
-    set(B_G, T * d.Hv);
-    set(B_O, T * d.vd);
-    set(B_Y, T * d.vd);
-    set(B_RL, T * d.ne);
-    set(B_ACT, S * d.nff_max);
-    set(B_GU, S * 2 * d.nff_max);  // the routed experts' gate | up rows, side by side (q4fast_experts)
-    set(B_DOWN, S * d.E);
-    set(B_SHGU, T * 2 * d.nsh);
-    set(B_SHACT, T * d.nsh);
-    set(B_SH, T * d.E);
-    set(B_SG, 2 * T);  // the shared gate's logits, then its sigmoid at T_cap
-    const bool ple = with_ple && m.hp().has_ple();
-    set(B_PKEY, ple ? T * d.D : 1);
-    set(B_PVAL, ple ? T * d.E : 1);
-    set(B_PKEYN, ple ? T * d.D : 1);
-    set(B_PQ, ple ? T * d.D : 1);
-    set(B_PGATE, ple ? T * d.hc : 1);
-    set(B_PGATED, ple ? T * d.D : 1);
-    set(B_PNORM, ple ? T * d.D : 1);
-    set(B_HIN, mtp ? T * d.D : 1);
-    set(B_CAT, mtp ? T * 2 * d.D : 1);
-    set(B_HD, mtp ? 2 * d.D : 1);
+    set(P_RES, T * d.D);
+    set(P_CUR, T * d.E);
+    set(P_BLK, T * d.E);
+    set(P_INJ, T * d.hc);
+    set(P_XN, T * d.D);
+    set(P_LO, T * std::max<int64_t>(d.lo_max, 64));
+    set(P_SG, 2 * T);  // the shared gate's logits, then its sigmoid at T_cap
+    set(P_WORK, wl.total);
+    set(P_HIN, mtp ? T * d.D : 1);
+    set(P_CAT, mtp ? T * 2 * d.D : 1);
+    set(P_HD, mtp ? 2 * d.D : 1);
     return n;
 }
 
 std::vector<int> q4_dev_forward_kept_bufs() {
-    return {B_RES, B_HD};
+    return {P_RES, P_HD};
 }
 
 float * q4_dev_forward_res(q4_fwd & f) {
-    return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
+    return f.buf.size() > (size_t) P_RES ? f.buf[(size_t) P_RES] : nullptr;
 }
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
@@ -2083,14 +2142,14 @@ int32_t * q4_dev_forward_sel_log(const q4_fwd & f) {
 }
 
 float * q4_dev_mtp_h(q4_fwd & f, int which) {
-    if (!f.mtp || (int) f.buf.size() != B_N) {
+    if (!f.mtp || (int) f.buf.size() != P_N) {
         return nullptr;
     }
-    return f.buf[(size_t) B_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
+    return f.buf[(size_t) P_HD] + (int64_t) (which & 1) * f.m->hp().hc_dim();
 }
 
 void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out) {
-    if (f.fb == nullptr || !f.mtp || (int) f.buf.size() != B_N) {
+    if (f.fb == nullptr || !f.mtp || (int) f.buf.size() != P_N) {
         throw q4::error("GPU backend: the MTP block is not set up");
     }
     if (st.T != 1 || h_in == nullptr || h_out == nullptr) {
@@ -2104,7 +2163,9 @@ void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float *
         }
         ~mtp_k2_guard() { fb->set_kernels2(false); }
     } kg(f.fb, f.kernels2 && f.fast != 0);
-    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
+    const dims d = dims_of(*f.m, f.T_cap, f.n_ctx);
+    runner     r{f, st, f.m->hp(), d, st.T, work_layout_of(d, st.T, f.attn_slots_max, f.m->hp().has_ple()),
+             false, false, {}};
     r.cell_pos();
     r.mtp_block(h_in, h_out);
 }
@@ -2116,8 +2177,10 @@ void q4_dev_forward_step(q4_fwd & f, const q4_step & st) {
     if (f.fb == nullptr) {
         throw q4::error("GPU backend: the device library has no fallback kernels");
     }
-    runner r{f, st, f.m->hp(), dims_of(*f.m, f.T_cap, f.n_ctx), st.T, false, false, {}};
-    if ((int) f.buf.size() != B_N) {
+    const dims d = dims_of(*f.m, f.T_cap, f.n_ctx);
+    runner     r{f, st, f.m->hp(), d, st.T, work_layout_of(d, st.T, f.attn_slots_max, f.m->hp().has_ple()),
+             false, false, {}};
+    if ((int) f.buf.size() != P_N) {
         throw q4::error("GPU backend: the forward's scratch is not allocated");
     }
     r.run();
